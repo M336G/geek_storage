@@ -34,7 +34,8 @@ pub fn reflink_or_copy(from: &Path, to: &Path) -> io::Result<()> {
 fn reflink(from: &Path, to: &Path) -> io::Result<()> {
     use std::os::unix::io::AsRawFd;
 
-    // `_IOW(0x94, 5, int)` from the Linux kernel headers (include/uapi/linux/fs.h).
+    // `_IOW(0x94, 9, int)` from the Linux kernel headers (include/uapi/linux/fs.h):
+    // (1 << 30) | (sizeof(int) << 16) | (0x94 << 8) | 9 = 0x40049409.
     // The ioctl encoding is architecture independent.
     const IOCTL_FICLONE: u64 = 0x40049409;
 
