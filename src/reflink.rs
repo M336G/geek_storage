@@ -1,21 +1,9 @@
-//! Copy-on-write file copy, replacing the abandoned `reflink` crate (v0.1.3,
-//! last release in 2019) which fails to build against modern `libc` on musl:
-//! `libc::ioctl` takes a typed request (`c_int` on musl, `c_ulong` on gnu)
-//! while the crate passes a plain `u64` constant. See nicokoch/reflink
-//! issues #4 ("Build fails against musl"), #8 ("Release a new version") and
-//! #11 ("Incompatible with musl").
-//!
-//! On Linux/Android this uses the `FICLONE` ioctl (supported by btrfs, XFS,
-//! ...), on macOS the `clonefile` syscall. Everywhere else - and as a
-//! fallback whenever the filesystem does not support CoW - it falls back to
-//! a regular copy, exactly like `reflink::reflink_or_copy` did.
-
 use std::fs;
 use std::io;
 use std::path::Path;
 
-/// Copies `from` to `to`, using copy-on-write when the platform and
-/// filesystem support it, falling back to a regular copy otherwise.
+// Copies `from` to `to`, using copy-on-write when the platform and
+// filesystem support it, falling back to a regular copy otherwise
 pub fn reflink_or_copy(from: &Path, to: &Path) -> io::Result<()> {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     if reflink(from, to).is_ok() {
@@ -33,30 +21,20 @@ pub fn reflink_or_copy(from: &Path, to: &Path) -> io::Result<()> {
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn reflink(from: &Path, to: &Path) -> io::Result<()> {
     use std::os::unix::io::AsRawFd;
-
-    // `_IOW(0x94, 9, int)` from the Linux kernel headers (include/uapi/linux/fs.h):
-    // (1 << 30) | (sizeof(int) << 16) | (0x94 << 8) | 9 = 0x40049409.
-    // The ioctl encoding is architecture independent.
-    const IOCTL_FICLONE: u64 = 0x40049409;
-
     let src = fs::File::open(from)?;
 
-    // create_new mimics the macOS clonefile behaviour.
+    // create_new mimics the macOS clonefile behavior
     let dest = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(to)?;
 
     let ret = unsafe {
-        // http://man7.org/linux/man-pages/man2/ioctl_ficlone.2.html
-        // The `as _` cast is required: libc types the ioctl request as
-        // `c_int` on musl and `c_ulong` on gnu.
-        libc::ioctl(dest.as_raw_fd(), IOCTL_FICLONE as _, src.as_raw_fd())
+        libc::ioctl(dest.as_raw_fd(), libc::FICLONE, src.as_raw_fd())
     };
 
     if ret == -1 {
         let err = io::Error::last_os_error();
-        // Remove the empty file that was created.
         let _ = fs::remove_file(to);
         Err(err)
     } else {
@@ -75,7 +53,7 @@ fn clonefile(from: &Path, to: &Path) -> io::Result<()> {
 
     const CLONE_NOOWNERCOPY: libc::c_int = 0x0002;
 
-    extern "C" {
+    unsafe extern "C" {
         // http://www.manpagez.com/man/2/clonefileat/
         // https://github.com/apple/darwin-xnu/blob/main/bsd/sys/clonefile.h
         fn clonefile(
