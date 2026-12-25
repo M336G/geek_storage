@@ -670,6 +670,11 @@ pub async fn upload_file(State(state): State<AppState>, headers: HeaderMap, Mult
     match db::hash_exists(&state.connection, &hash).await {
         Ok(Some(existing_id)) => {
             let _ = fs::remove_file(&temp_path).await;
+
+            if let Err(error) = db::update_last_accessed(&state.connection, &existing_id).await {
+                eprintln!("Failed to update last access time: {error}");
+            }
+            
             return (
                 StatusCode::OK,
                 Json(json!({
