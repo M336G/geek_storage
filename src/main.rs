@@ -33,7 +33,8 @@ struct AppState {
     max_storage_limit: u64,
     max_file_size: u64,
     max_unaccessed_time: u64,
-    compress_audio: bool
+    compress_audio: bool,
+    allow_private_links: bool
 }
 
 #[tokio::main]
@@ -90,6 +91,14 @@ async fn main() {
     }
 
     let compress_audio = env::var("COMPRESS_AUDIO").is_ok_and(|value| value.eq_ignore_ascii_case("true"));
+
+    // By default, link uploads are restricted to publicly routable addresses to
+    // prevent Server-Side Request Forgery (SSRF) against internal services.
+    // Set ALLOW_PRIVATE_LINKS=true only in development/testing environments.
+    let allow_private_links = env::var("ALLOW_PRIVATE_LINKS").is_ok_and(|value| value.eq_ignore_ascii_case("true"));
+    if allow_private_links {
+        println!("WARNING: ALLOW_PRIVATE_LINKS is enabled - link uploads can target private/internal addresses!");
+    }
     if compress_audio {
         match FFmpeg::auto_download().await {
             Ok(Some((handle, mut progress))) => {
@@ -112,6 +121,15 @@ async fn main() {
     let client = Client::builder()
         .user_agent(format!("GeekStorage/{}", env!("CARGO_PKG_VERSION")))
         .timeout(Duration::from_secs(10))
+        // Redirects are followed manually in the link upload handler so that
+        // every hop can be validated against SSRF; disable automatic following.
+        .redirect(reqwest::redirect::Policy::none())
+        // Enforce the public-IP restriction at connect time (see
+        // endpoints::upload::PublicOnlyResolver) so DNS answers cannot change
+        // between validation and the actual connection.
+        .dns_resolver(endpoints::upload::PublicOnlyResolver {
+            allow_private: allow_private_links,
+        })
         .build()
         .unwrap();
 
@@ -127,7 +145,8 @@ async fn main() {
         max_storage_limit,
         max_file_size,
         max_unaccessed_time,
-        compress_audio
+        compress_audio,
+        allow_private_links
     };
 
     if max_unaccessed_time > 0 {
