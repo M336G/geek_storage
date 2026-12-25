@@ -1,10 +1,13 @@
 use axum::{Json, extract::{FromRequest, Multipart, Request, State}, http::{HeaderMap, StatusCode}, response::IntoResponse};
 use essi_ffmpeg::FFmpeg;
 use crate::reflink::reflink_or_copy;
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+use reqwest::Url;
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use std::{future::Future, path::Path, process::Stdio};
-use tokio::{fs::{self, File}, io::{AsyncReadExt, AsyncWriteExt}, task::spawn_blocking};
+use subtle::ConstantTimeEq;
+use std::{future::Future, net::{IpAddr, SocketAddr}, path::Path, process::Stdio};
+use tokio::{fs::{self, File}, io::{AsyncReadExt, AsyncWriteExt}, net::lookup_host, task::spawn_blocking};
 use rand::{RngExt, distr::Alphanumeric};
 
 use crate::{AppState, db};
@@ -36,6 +39,165 @@ pub fn generate_id() -> String {
         .take(5)
         .map(char::from)
         .collect()
+}
+
+// Returns true when an IP address is globally routable, i.e. not private,
+// loopback, link-local, multicast, carrier-grade-NAT or otherwise reserved.
+// Used to block Server-Side Request Forgery (SSRF) via link uploads.
+//
+// Implemented with explicit range checks instead of `IpAddr::is_global()`,
+// which is still an unstable library feature.
+fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_public_ipv4(v4.octets()),
+        IpAddr::V6(v6) => is_public_ipv6(v6.octets()),
+    }
+}
+
+fn is_public_ipv4(o: [u8; 4]) -> bool {
+    match o[0] {
+        0 => false, // 0.0.0.0/8 "this network"
+        10 => false, // 10.0.0.0/8 private
+        127 => false, // 127.0.0.0/8 loopback
+        169 if o[1] == 254 => false, // 169.254.0.0/16 link-local (cloud metadata)
+        172 if (16..=31).contains(&o[1]) => false, // 172.16.0.0/12 private
+        192 if o[1] == 168 => false, // 192.168.0.0/16 private
+        192 if o[1] == 0 && o[2] == 0 => false, // 192.0.0.0/24 IETF protocol assignments
+        198 if o[1] == 18 || o[1] == 19 => false, // 198.18.0.0/15 benchmarking
+        100 if (64..=127).contains(&o[1]) => false, // 100.64.0.0/10 carrier-grade NAT
+        224..=255 => false, // multicast, reserved and broadcast
+        _ => true,
+    }
+}
+
+fn is_public_ipv6(o: [u8; 16]) -> bool {
+    // IPv4-mapped (::ffff:a.b.c.d): validate the embedded IPv4 address instead.
+    if o[..10].iter().all(|byte| *byte == 0) && o[10] == 0xff && o[11] == 0xff {
+        return is_public_ipv4([o[12], o[13], o[14], o[15]]);
+    }
+
+    // :: (unspecified) and ::1 (loopback)
+    if o.iter().all(|byte| *byte == 0) {
+        return false;
+    }
+    if o[..15].iter().all(|byte| *byte == 0) && o[15] == 1 {
+        return false;
+    }
+
+    // ff00::/8 multicast
+    if o[0] == 0xff {
+        return false;
+    }
+    // fc00::/7 unique-local addresses
+    if o[0] & 0xfe == 0xfc {
+        return false;
+    }
+    // fe80::/10 link-local
+    if o[0] == 0xfe && (o[1] & 0xc0) == 0x80 {
+        return false;
+    }
+    // 64:ff9b::/96 NAT64 and 2002::/16 6to4 transition prefixes: they can
+    // embed an arbitrary IPv4 address, so they are not treated as public.
+    if o.starts_with(&[0x00, 0x64, 0xff, 0x9b, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]) {
+        return false;
+    }
+    if o[0] == 0x20 && o[1] == 0x02 {
+        return false;
+    }
+
+    true
+}
+
+/// A DNS resolver that only ever returns publicly routable addresses.
+///
+/// It is installed on the link-download HTTP client so that the public-IP
+/// check happens at connect time, on the exact resolution result that is
+/// connected to. This closes the DNS-rebinding window that would otherwise
+/// exist between a separate validation lookup (in `validate_link_url`) and
+/// the connector performing its own lookup when opening the connection.
+///
+/// Note: hyper only consults the resolver for hostnames. Literal IP addresses
+/// in the URL bypass it, but those are already rejected up front by
+/// `validate_link_url`, so both paths are covered.
+pub struct PublicOnlyResolver {
+    pub allow_private: bool,
+}
+
+impl Resolve for PublicOnlyResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let allow_private = self.allow_private;
+        Box::pin(async move {
+            let host = name.as_str();
+            let addrs = lookup_host((host, 0u16)).await?;
+
+            let filtered: Vec<SocketAddr> = addrs
+                .into_iter()
+                .filter(|addr| allow_private || is_public_ip(addr.ip()))
+                .collect();
+
+            if filtered.is_empty() {
+                return Err(format!("no publicly routable address for host {host}").into());
+            }
+
+            // The connector sets the real port on these addresses afterwards,
+            // so resolving with port 0 (like the default resolver) is fine.
+            Ok(Box::new(filtered.into_iter()) as Addrs)
+        })
+    }
+}
+
+// Pre-fetch validation of a link upload URL:
+//  - must use the http(s) scheme
+//  - must have a host
+//  - unless `allow_private` is set, the host must resolve exclusively to
+//    publicly routable IP addresses, which blocks SSRF against internal
+//    services and cloud metadata endpoints (e.g. 169.254.169.254)
+//
+// This is an early, fail-fast check. The authoritative enforcement happens at
+// connect time through `PublicOnlyResolver`, so a DNS answer that changes
+// between this check and the actual connection cannot smuggle an internal
+// address past the server.
+async fn validate_link_url(url: &str, allow_private: bool) -> Result<Url, ()> {
+    let parsed = Url::parse(url).map_err(|_| ())?;
+
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(());
+    }
+
+    let host = parsed.host_str().ok_or(())?;
+
+    if allow_private {
+        return Ok(parsed);
+    }
+
+    // `Url::host_str()` returns IPv6 hosts wrapped in brackets (e.g. "[::1]"),
+    // which the system resolver rejects. Strip the brackets so that IPv6
+    // literals resolve (and get checked) just like IPv4 ones.
+    let lookup_target = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host);
+
+    // Resolve every address for the host and reject the URL if any of them is
+    // not publicly routable. This is a fail-fast pre-check only: the
+    // authoritative enforcement happens at connect time in `PublicOnlyResolver`
+    // (installed on the HTTP client), which re-resolves and filters on the very
+    // connection that is made. That closes the DNS-rebinding window that would
+    // otherwise exist between this check and the connector's own lookup.
+    let mut resolved_any = false;
+    let addresses = lookup_host((lookup_target, 0u16)).await.map_err(|_| ())?;
+    for address in addresses {
+        resolved_any = true;
+        if !is_public_ip(address.ip()) {
+            return Err(());
+        }
+    }
+
+    if !resolved_any {
+        return Err(());
+    }
+
+    Ok(parsed)
 }
 
 async fn is_audio_file(path: &Path) -> bool {
@@ -96,7 +258,9 @@ pub async fn upload_file(State(state): State<AppState>, headers: HeaderMap, Mult
             .and_then(|value| value.strip_prefix("Bearer "));
 
         match authorization {
-            Some(supplied_token) if supplied_token == token => {}
+            // Constant-time comparison to avoid leaking the token through
+            // timing differences in the byte-by-byte string comparison.
+            Some(supplied_token) if bool::from(supplied_token.as_bytes().ct_eq(token.as_bytes())) => {}
             _ => return (
                 StatusCode::UNAUTHORIZED,
                 Json(json!({
@@ -258,8 +422,46 @@ pub async fn upload_file(State(state): State<AppState>, headers: HeaderMap, Mult
                     }
                 };
 
-                let mut response = match state.client.get(link).send().await {
-                    Ok(response) => match response.error_for_status() {
+                // Validate the supplied URL before fetching it. By default this
+                // blocks SSRF against private/internal addresses (lifted only via
+                // ALLOW_PRIVATE_LINKS for development). Redirects are followed
+                // manually so that every hop goes through the same validation.
+                let mut current_url = match validate_link_url(&link, state.allow_private_links).await {
+                    Ok(url) => url,
+                    Err(_) => {
+                        eprintln!("Rejected link upload: URL is invalid or points to a non-public address");
+                        return (
+                            StatusCode::BAD_GATEWAY,
+                            Json(json!({
+                                "error": "Failed downloading from the link supplied",
+                                "id": null
+                            }))
+                        );
+                    }
+                };
+
+                let mut redirects = 0;
+                // Bound the total time spent following redirects: the client
+                // timeout applies per hop, so without this a slow/malicious
+                // origin could hold the handler for ~10s x (1 + redirect count).
+                let link_deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+                let final_response = loop {
+                    if std::time::Instant::now() >= link_deadline {
+                        eprintln!("Failed link download: redirect chain took too long");
+                        return (
+                            StatusCode::BAD_GATEWAY,
+                            Json(json!({
+                                "error": "Failed downloading from the link supplied",
+                                "id": null
+                            }))
+                        );
+                    }
+
+                    let candidate = match state.client
+                        .get(current_url.clone())
+                        .send()
+                        .await
+                    {
                         Ok(response) => response,
                         Err(error) => {
                             eprintln!("Failed link download: {error}");
@@ -271,9 +473,15 @@ pub async fn upload_file(State(state): State<AppState>, headers: HeaderMap, Mult
                                 }))
                             );
                         }
-                    },
-                    Err(error) => {
-                        eprintln!("Failed link download: {error}");
+                    };
+
+                    if !candidate.status().is_redirection() {
+                        break candidate;
+                    }
+
+                    redirects += 1;
+                    if redirects > 10 {
+                        eprintln!("Rejected link upload: too many redirects");
                         return (
                             StatusCode::BAD_GATEWAY,
                             Json(json!({
@@ -282,7 +490,60 @@ pub async fn upload_file(State(state): State<AppState>, headers: HeaderMap, Mult
                             }))
                         );
                     }
+
+                    let location = candidate
+                        .headers()
+                        .get(reqwest::header::LOCATION)
+                        .and_then(|value| value.to_str().ok())
+                        .map(|value| value.to_string());
+
+                    let Some(location) = location else {
+                        // Redirect without a target: treat it as the final response
+                        break candidate;
+                    };
+
+                    let Ok(next_url) = current_url.join(&location) else {
+                        eprintln!("Rejected link upload: invalid redirect target");
+                        return (
+                            StatusCode::BAD_GATEWAY,
+                            Json(json!({
+                                "error": "Failed downloading from the link supplied",
+                                "id": null
+                            }))
+                        );
+                    };
+
+                    match validate_link_url(next_url.as_str(), state.allow_private_links).await {
+                        Ok(url) => current_url = url,
+                        Err(_) => {
+                            eprintln!("Rejected link upload: redirect points to a non-public address");
+                            return (
+                                StatusCode::BAD_GATEWAY,
+                                Json(json!({
+                                    "error": "Failed downloading from the link supplied",
+                                    "id": null
+                                }))
+                            );
+                        }
+                    }
                 };
+
+                // Only a 2xx counts as a successful download. In particular a
+                // 3xx that reaches here means a redirect without a usable
+                // Location header; reject it instead of storing the redirect
+                // body as the uploaded file.
+                if !final_response.status().is_success() {
+                    eprintln!("Failed link download: unexpected status {}", final_response.status());
+                    return (
+                        StatusCode::BAD_GATEWAY,
+                        Json(json!({
+                            "error": "Failed downloading from the link supplied",
+                            "id": null
+                        }))
+                    );
+                }
+
+                let mut response = final_response;
 
                 let mut file = match File::create(&temp_path).await {
                     Ok(f) => f,

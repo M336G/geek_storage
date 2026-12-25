@@ -93,10 +93,15 @@ pub async fn get_total_size(_pool: &SqlitePool) -> u64 {
 
 // Add a new file to the database
 pub async fn add_file(pool: &SqlitePool, file: &File) -> Result<bool, sqlx::Error> {
-    let result = sqlx::query("INSERT OR IGNORE INTO files (id, hash, size) VALUES (?, ?, ?)")
+    // Stamp the file with the current time so that a freshly uploaded file is
+    // not immediately considered "never accessed" by the expiry policy below.
+    let now = Utc::now().timestamp();
+
+    let result = sqlx::query("INSERT OR IGNORE INTO files (id, hash, size, lastAccessedOn) VALUES (?, ?, ?, ?)")
         .bind(&file.id)
         .bind(&file.hash)
         .bind(file.size as i64)
+        .bind(now)
         .execute(pool)
         .await?;
 
@@ -107,7 +112,7 @@ pub async fn add_file(pool: &SqlitePool, file: &File) -> Result<bool, sqlx::Erro
         files().insert(file.id.clone(), CachedFile {
             hash: file.hash.clone(),
             size: file.size,
-            last_accessed: None
+            last_accessed: Some(now)
         });
         TOTAL_FILES.fetch_add(1, Ordering::Relaxed);
         TOTAL_SIZE.fetch_add(file.size, Ordering::Relaxed);
@@ -160,7 +165,11 @@ pub async fn get_expired_files(_pool: &SqlitePool, max_unaccessed_time: u64) -> 
 
     files()
         .iter()
-        .filter(|entry| entry.last_accessed.map_or(true, |timestamp| timestamp < threshold))
+        // A NULL lastAccessedOn means "never accessed yet". Those files are
+        // deliberately NOT treated as expired: purging them would delete
+        // freshly uploaded files that simply have not been downloaded yet.
+        // (add_file now stamps a timestamp, and a migration backfills old rows.)
+        .filter(|entry| entry.last_accessed.map_or(false, |timestamp| timestamp < threshold))
         .map(|entry| entry.key().clone())
         .collect()
 }
