@@ -97,7 +97,7 @@ async fn main() {
     // Set ALLOW_PRIVATE_LINKS=true only in development/testing environments.
     let allow_private_links = env::var("ALLOW_PRIVATE_LINKS").is_ok_and(|value| value.eq_ignore_ascii_case("true"));
     if allow_private_links {
-        println!("WARNING: ALLOW_PRIVATE_LINKS is enabled - link uploads can target private/internal addresses!");
+        println!("ALLOW_PRIVATE_LINKS enabled; link uploads can target private/internal addresses!");
     }
     if compress_audio {
         match FFmpeg::auto_download().await {

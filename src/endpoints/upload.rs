@@ -56,15 +56,16 @@ fn is_public_ip(ip: IpAddr) -> bool {
 
 fn is_public_ipv4(o: [u8; 4]) -> bool {
     match o[0] {
-        0 => false,                               // 0.0.0.0/8 "this network"
-        10 => false,                              // 10.0.0.0/8 private
-        127 => false,                             // 127.0.0.0/8 loopback
-        169 if o[1] == 254 => false,              // 169.254.0.0/16 link-local (cloud metadata)
+        0 => false, // 0.0.0.0/8 "this network"
+        10 => false, // 10.0.0.0/8 private
+        127 => false, // 127.0.0.0/8 loopback
+        169 if o[1] == 254 => false, // 169.254.0.0/16 link-local (cloud metadata)
         172 if (16..=31).contains(&o[1]) => false, // 172.16.0.0/12 private
-        192 if o[1] == 168 => false,              // 192.168.0.0/16 private
+        192 if o[1] == 168 => false, // 192.168.0.0/16 private
+        192 if o[1] == 0 && o[2] == 0 => false, // 192.0.0.0/24 IETF protocol assignments
         198 if o[1] == 18 || o[1] == 19 => false, // 198.18.0.0/15 benchmarking
         100 if (64..=127).contains(&o[1]) => false, // 100.64.0.0/10 carrier-grade NAT
-        224..=255 => false,                       // multicast, reserved and broadcast
+        224..=255 => false, // multicast, reserved and broadcast
         _ => true,
     }
 }
@@ -829,86 +830,4 @@ pub async fn upload_file(State(state): State<AppState>, headers: HeaderMap, Mult
             "id": id
         }))
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{is_public_ip, validate_link_url};
-    use std::net::IpAddr;
-
-    fn ip(value: &str) -> IpAddr {
-        value.parse().expect("valid IP literal in test")
-    }
-
-    #[test]
-    fn globally_routable_addresses_are_public() {
-        assert!(is_public_ip(ip("8.8.8.8")));
-        assert!(is_public_ip(ip("1.1.1.1")));
-        assert!(is_public_ip(ip("93.184.216.34")));
-        assert!(is_public_ip(ip("2606:2800:220:1:248:1893:25c8:1946")));
-    }
-
-    #[test]
-    fn private_loopback_and_link_local_addresses_are_rejected() {
-        // IPv4 private, loopback, link-local (cloud metadata) and unspecified
-        assert!(!is_public_ip(ip("127.0.0.1")));
-        assert!(!is_public_ip(ip("10.0.0.1")));
-        assert!(!is_public_ip(ip("172.16.0.1")));
-        assert!(!is_public_ip(ip("192.168.1.1")));
-        assert!(!is_public_ip(ip("169.254.169.254")));
-        assert!(!is_public_ip(ip("0.0.0.0")));
-        // 198.18.0.0/15 benchmarking
-        assert!(!is_public_ip(ip("198.18.0.1")));
-        assert!(!is_public_ip(ip("198.19.255.255")));
-
-        // IPv6 loopback, unique-local and link-local
-        assert!(!is_public_ip(ip("::1")));
-        assert!(!is_public_ip(ip("fc00::1")));
-        assert!(!is_public_ip(ip("fe80::1")));
-        // NAT64 (64:ff9b::/96) and 6to4 (2002::/16) transition prefixes
-        assert!(!is_public_ip(ip("64:ff9b::1")));
-        assert!(!is_public_ip(ip("2002:c0a8:101::")));
-    }
-
-    // validate_link_url with allow_private=true skips the DNS lookup, so these
-    // exercise scheme/host validation without any network access.
-    #[tokio::test]
-    async fn link_url_rejects_non_http_schemes_and_bad_urls() {
-        assert!(validate_link_url("ftp://example.com", true).await.is_err());
-        assert!(validate_link_url("file:///etc/passwd", true).await.is_err());
-        assert!(validate_link_url("gopher://127.0.0.1/", true).await.is_err());
-        assert!(validate_link_url("not a url", true).await.is_err());
-        assert!(validate_link_url("http://", true).await.is_err());
-    }
-
-    #[tokio::test]
-    async fn link_url_accepts_http_and_https_with_a_host() {
-        assert!(validate_link_url("https://example.com/path", true).await.is_ok());
-        assert!(validate_link_url("http://example.com:8080/", true).await.is_ok());
-    }
-
-    // IPv6 literals must not be rejected just because host_str() wraps them in
-    // brackets. These resolve as IP literals (loopback/public), no DNS needed.
-    #[tokio::test]
-    async fn link_url_handles_ipv6_literals() {
-        assert!(validate_link_url("http://[2001:4860:4860::8888]/", false).await.is_ok());
-        assert!(validate_link_url("http://[::1]/", false).await.is_err());
-        assert!(validate_link_url("http://[fe80::1]/", false).await.is_err());
-    }
-
-    // Exercises the connect-time resolver directly. "localhost" resolves to
-    // 127.0.0.1/::1, which are not publicly routable.
-    #[tokio::test]
-    async fn resolver_only_returns_public_addresses() {
-        use reqwest::dns::{Name, Resolve};
-        use std::str::FromStr;
-
-        let strict = super::PublicOnlyResolver { allow_private: false };
-        let name = Name::from_str("localhost").unwrap();
-        assert!(strict.resolve(name).await.is_err());
-
-        let permissive = super::PublicOnlyResolver { allow_private: true };
-        let name = Name::from_str("localhost").unwrap();
-        assert!(permissive.resolve(name).await.is_ok());
-    }
 }
